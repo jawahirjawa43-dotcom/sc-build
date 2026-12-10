@@ -1,0 +1,114 @@
+name: web2apk
+run-name: ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag: { required: true }
+      package: { required: false }
+      version: { required: false }
+      url: { required: true }
+      app_name: { required: true }
+      icon_url: { required: true }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: { contents: read }
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable }
+      - name: Build
+        env:
+          PKG: ${{ inputs.package }}
+          VER: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          APP_URL: ${{ inputs.url }}
+          APP_NAME: ${{ inputs.app_name }}
+          ICON_URL: ${{ inputs.icon_url }}
+        run: |
+          T=${ICON_URL%/*}
+          gh release download "${T##*/}" -R "$GITHUB_REPOSITORY" -p icon.png
+          flutter create --platforms=android --project-name webapp app
+          cd app
+          flutter pub add webview_flutter
+          cat > lib/main.dart <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+
+          void main() => runApp(const MaterialApp(debugShowCheckedModeBanner: false, home: Web()));
+
+          class Web extends StatefulWidget {
+            const Web({super.key});
+            @override
+            State<Web> createState() => _WebState();
+          }
+
+          class _WebState extends State<Web> {
+            int progress = 0;
+            late final WebViewController c = WebViewController()
+              ..setJavaScriptMode(JavaScriptMode.unrestricted)
+              ..setNavigationDelegate(NavigationDelegate(onProgress: (p) => setState(() => progress = p)))
+              ..loadRequest(Uri.parse(const String.fromEnvironment('APP_URL')));
+
+            @override
+            Widget build(BuildContext context) => PopScope(
+                  canPop: false,
+                  onPopInvokedWithResult: (didPop, _) async {
+                    if (didPop) return;
+                    await c.canGoBack() ? c.goBack() : SystemNavigator.pop();
+                  },
+                  child: Scaffold(
+                    body: SafeArea(
+                      child: Column(children: [
+                        if (progress < 100) LinearProgressIndicator(value: progress / 100),
+                        Expanded(child: WebViewWidget(controller: c)),
+                      ]),
+                    ),
+                  ),
+                );
+          }
+          DART
+          M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' $M
+          python3 - <<'PY'
+          import os, re, html
+          p = 'android/app/src/main/AndroidManifest.xml'
+          name = html.escape(os.environ['APP_NAME'])
+          s = open(p).read()
+          s = re.sub(r'android:label="[^"]*"', lambda m: 'android:label="%s"' % name, s)
+          open(p, 'w').write(s)
+          PY
+          for f in android/app/src/main/res/mipmap-*/ic_launcher.png; do
+            convert ../icon.png -resize 192x192^ -gravity center -extent 192x192 "$f"
+          done
+          [ -z "$PKG" ] || sed -i -E "s/applicationId[ =]+\"[^\"]*\"/applicationId = \"$PKG\"/" android/app/build.gradle*
+          V=(); [ -z "$VER" ] || V=(--build-name "$VER" --build-number "$GITHUB_RUN_NUMBER")
+          flutter build apk --release --target-platform android-arm64 --dart-define=APP_URL="$APP_URL" "${V[@]}"
+          cp build/app/outputs/flutter-apk/app-release.apk ../app.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: apk, path: app.apk, retention-days: 1 }
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: apk }
+      - name: Tanda tangani release (job terpisah, kode user tidak bisa membaca keystore)
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+          MODE: ${{ inputs.build_type || 'release' }}
+        run: |
+          if [ "$MODE" = release ] && [ -n "$KS" ]; then
+            echo "$KS" | base64 -d > key.jks
+            SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+            "$SIGNER" sign --ks key.jks --ks-key-alias "$KS_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS app.apk
+          fi
+      - env: { GH_TOKEN: '${{ github.token }}', TAG: '${{ inputs.tag }}' }
+        run: gh release upload "$TAG" app.apk -R "$GITHUB_REPOSITORY"
